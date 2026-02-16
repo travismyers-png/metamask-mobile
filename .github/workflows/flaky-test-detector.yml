@@ -1,0 +1,172 @@
+name: Flaky Test Detector
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_runs:
+        description: 'Number of times to run the test suite'
+        required: false
+        default: '3'
+        type: string
+      test_pattern:
+        description: 'Test file pattern to check (e.g., e2e/specs/accounts/*.spec.ts)'
+        required: false
+        default: ''
+        type: string
+  schedule:
+    - cron: '0 3 * * 1'
+
+jobs:
+  detect-flaky-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        run_number: [1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Run unit tests (attempt ${{ matrix.run_number }})
+        id: test_run
+        continue-on-error: true
+        run: |
+          TEST_PATTERN="${{ github.event.inputs.test_pattern }}"
+          if [ -n "$TEST_PATTERN" ]; then
+            yarn test:unit --json --outputFile="test-results-${{ matrix.run_number }}.json" -- "$TEST_PATTERN" 2>&1 || true
+          else
+            yarn test:unit --json --outputFile="test-results-${{ matrix.run_number }}.json" 2>&1 || true
+          fi
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-run-${{ matrix.run_number }}
+          path: test-results-${{ matrix.run_number }}.json
+          retention-days: 7
+
+  analyze-results:
+    needs: detect-flaky-tests
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all test results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-results-run-*
+          merge-multiple: true
+
+      - name: Analyze flaky tests
+        run: |
+          cat > analyze-flaky.js << 'SCRIPT'
+          const fs = require('fs');
+          const path = require('path');
+
+          const results = [];
+          const files = fs.readdirSync('.').filter(f => f.startsWith('test-results-') && f.endsWith('.json'));
+
+          for (const file of files) {
+            try {
+              const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+              if (data.testResults) {
+                results.push({ file, testResults: data.testResults });
+              }
+            } catch (e) {
+              console.log(`Warning: Could not parse ${file}: ${e.message}`);
+            }
+          }
+
+          if (results.length === 0) {
+            console.log('No test results found to analyze.');
+            process.exit(0);
+          }
+
+          const testOutcomes = new Map();
+
+          for (const run of results) {
+            for (const suite of run.testResults) {
+              for (const test of suite.assertionResults || []) {
+                const testId = `${suite.testFilePath || suite.name}::${test.fullName || test.title}`;
+                if (!testOutcomes.has(testId)) {
+                  testOutcomes.set(testId, { pass: 0, fail: 0, name: test.fullName || test.title, file: suite.testFilePath || suite.name });
+                }
+                const outcome = testOutcomes.get(testId);
+                if (test.status === 'passed') {
+                  outcome.pass++;
+                } else if (test.status === 'failed') {
+                  outcome.fail++;
+                }
+              }
+            }
+          }
+
+          const flakyTests = [];
+          for (const [id, outcome] of testOutcomes) {
+            if (outcome.pass > 0 && outcome.fail > 0) {
+              flakyTests.push({
+                name: outcome.name,
+                file: outcome.file,
+                passCount: outcome.pass,
+                failCount: outcome.fail,
+                totalRuns: outcome.pass + outcome.fail,
+                flakinessRate: ((outcome.fail / (outcome.pass + outcome.fail)) * 100).toFixed(1),
+              });
+            }
+          }
+
+          flakyTests.sort((a, b) => parseFloat(b.flakinessRate) - parseFloat(a.flakinessRate));
+
+          console.log('\n========================================');
+          console.log('       FLAKY TEST DETECTION REPORT      ');
+          console.log('========================================\n');
+          console.log(`Total unique tests analyzed: ${testOutcomes.size}`);
+          console.log(`Total test runs analyzed: ${results.length}`);
+          console.log(`Flaky tests detected: ${flakyTests.length}\n`);
+
+          if (flakyTests.length > 0) {
+            console.log('Flaky Tests:');
+            console.log('------------');
+            for (const test of flakyTests) {
+              console.log(`\n  Test: ${test.name}`);
+              console.log(`  File: ${test.file}`);
+              console.log(`  Passed: ${test.passCount}/${test.totalRuns} | Failed: ${test.failCount}/${test.totalRuns}`);
+              console.log(`  Flakiness Rate: ${test.flakinessRate}%`);
+            }
+
+            const report = {
+              generatedAt: new Date().toISOString(),
+              totalTests: testOutcomes.size,
+              totalRuns: results.length,
+              flakyTestCount: flakyTests.length,
+              flakyTests,
+            };
+
+            fs.writeFileSync('flaky-test-report.json', JSON.stringify(report, null, 2));
+            console.log('\nReport saved to flaky-test-report.json');
+          } else {
+            console.log('No flaky tests detected across all runs.');
+          }
+          SCRIPT
+
+          node analyze-flaky.js
+
+      - name: Upload flaky test report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flaky-test-report
+          path: flaky-test-report.json
+          retention-days: 30
+          if-no-files-found: ignore

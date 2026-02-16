@@ -478,4 +478,105 @@ For detailed E2E framework documentation, patterns, and best practices, see:
 
 - **[E2E Framework Guide](../../e2e/framework/README.md)** - Comprehensive guide to the TypeScript testing framework
 - **[Mocking Guide](../../e2e/MOCKING.md)** - Guide on how to mock API call in tests
+- **[Test Stability Plan](../../e2e/TEST_STABILITY_PLAN.md)** - Plan for improving test stability and reducing flakiness
 - **[General E2E Best Practices](https://github.com/MetaMask/contributor-docs/blob/main/docs/testing/e2e-testing.md)** - MetaMask-wide testing guidelines
+
+## Test Stability
+
+### Overview
+
+The E2E test suite includes utilities to improve test reliability and reduce flakiness. These tools help manage transient failures, ensure proper test isolation, and detect flaky tests proactively.
+
+### Retry Mechanisms
+
+The `RetryHelper` utility (`e2e/utils/RetryHelper.ts`) provides configurable retry logic with exponential backoff for actions and assertions that may fail transiently.
+
+#### retryAction
+
+Use `retryAction` for operations that may fail due to timing issues, such as tapping elements that are still loading:
+
+```typescript
+import { retryAction } from '../utils/RetryHelper';
+
+await retryAction(async () => {
+  await element(by.id('submit-button')).tap();
+}, { maxRetries: 3, description: 'Tap submit button' });
+```
+
+#### retryAssertion
+
+Use `retryAssertion` for visibility checks and other assertions that depend on async rendering:
+
+```typescript
+import { retryAssertion } from '../utils/RetryHelper';
+
+await retryAssertion(async () => {
+  await expect(element(by.id('success-message'))).toBeVisible();
+}, { maxRetries: 3, description: 'Verify success message' });
+```
+
+#### retryTestBody
+
+Use `retryTestBody` to wrap an entire test function with retry logic for known flaky tests:
+
+```typescript
+import { retryTestBody } from '../utils/RetryHelper';
+
+it('should complete swap', async () => {
+  await retryTestBody(async () => {
+    await navigateToSwap();
+    await performSwap();
+    await verifySwapComplete();
+  }, { maxRetries: 2, description: 'Complete swap test' });
+});
+```
+
+#### Configuration Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `maxRetries` | 3 | Maximum number of retry attempts |
+| `baseDelay` | 1000ms | Initial delay between retries |
+| `maxDelay` | 10000ms | Maximum delay between retries |
+| `backoffMultiplier` | 2 | Multiplier for exponential backoff |
+| `description` | 'operation' | Description for logging |
+
+### Test Isolation
+
+The `TestIsolation` utility (`e2e/utils/TestIsolation.ts`) provides structured setup and teardown to prevent state leakage between tests.
+
+```typescript
+import { createTestIsolation, registerCleanup } from '../utils/TestIsolation';
+
+describe('My Test Suite', () => {
+  const isolation = createTestIsolation('My Test Suite');
+  beforeEach(isolation.beforeEach);
+  afterEach(isolation.afterEach);
+
+  it('should work', async () => {
+    const server = await startServer();
+    registerCleanup(async () => server.stop(), 'Stop test server');
+    // test code
+  });
+});
+```
+
+### Mock Server Stability
+
+The mock server (`e2e/api-mocking/mock-server.ts`) includes:
+
+- **Startup retry logic**: Automatically retries server startup up to 3 times with increasing delays to handle transient port conflicts
+- **Graceful shutdown with timeout**: Server shutdown has a 5-second timeout to prevent tests from hanging during cleanup
+- **Live request tracking**: All unmocked requests are tracked and reported at test end
+
+### Flaky Test Detection
+
+A GitHub Actions workflow (`.github/workflows/flaky-test-detector.yml`) runs the test suite multiple times and analyzes results to detect flaky tests.
+
+- **Scheduled**: Runs weekly on Monday at 3:00 AM UTC
+- **Manual**: Can be triggered with custom parameters (number of runs, test file pattern)
+- **Reports**: Generates a JSON report with flakiness rates, uploaded as a CI artifact
+
+### Quarantine Process
+
+Tests that are consistently flaky should be moved to `e2e/specs/quarantine/` with the `.failing.ts` extension. This prevents them from blocking CI while they are being investigated. When a quarantined test is fixed, it should be moved back to its original location and the quarantine entry removed.

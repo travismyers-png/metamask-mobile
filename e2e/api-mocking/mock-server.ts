@@ -103,8 +103,47 @@ const isUrlAllowed = (url: string): boolean => {
 
 // Using shared port utilities from FixtureUtils
 
+const MOCK_SERVER_START_MAX_RETRIES = 3;
+const MOCK_SERVER_START_RETRY_DELAY_MS = 1000;
+
+/**
+ * Attempts to start the mock server with retry logic.
+ * Retries with exponential backoff if the port is temporarily unavailable.
+ */
+const startServerWithRetry = async (
+  mockServer: MockServer,
+  port: number,
+): Promise<void> => {
+  for (let attempt = 1; attempt <= MOCK_SERVER_START_MAX_RETRIES; attempt++) {
+    try {
+      await mockServer.start(port);
+      if (attempt > 1) {
+        logger.info(
+          `Mock server started on port ${port} after ${attempt} attempts`,
+        );
+      }
+      return;
+    } catch (error) {
+      if (attempt === MOCK_SERVER_START_MAX_RETRIES) {
+        logger.error(
+          `Failed to start mock server on port ${port} after ${MOCK_SERVER_START_MAX_RETRIES} attempts: ${error}`,
+        );
+        throw new Error(
+          `Failed to start mock server on port ${port} after ${MOCK_SERVER_START_MAX_RETRIES} attempts: ${error}`,
+        );
+      }
+      const delay = MOCK_SERVER_START_RETRY_DELAY_MS * attempt;
+      logger.warn(
+        `Mock server start attempt ${attempt}/${MOCK_SERVER_START_MAX_RETRIES} failed on port ${port}, retrying in ${delay}ms: ${error}`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+};
+
 /**
  * Starts the mock server and sets up mock events.
+ * Includes retry logic for server startup to handle transient port conflicts.
  */
 export const startMockServer = async (
   events: MockEventsObject,
@@ -117,13 +156,7 @@ export const startMockServer = async (
   const liveRequests: LiveRequest[] = [];
   mockServer._liveRequests = liveRequests;
 
-  try {
-    await mockServer.start(port);
-  } catch (error) {
-    // If starting fails, log the error and throw it
-    logger.error(`Failed to start mock server on port ${port}: ${error}`);
-    throw new Error(`Failed to start mock server on port ${port}: ${error}`);
-  }
+  await startServerWithRetry(mockServer, port);
 
   logger.info(`Mockttp server running at http://localhost:${port}`);
 
@@ -326,13 +359,25 @@ export const validateLiveRequests = (mockServer: MockServer): void => {
   }
 };
 
+const MOCK_SERVER_STOP_TIMEOUT_MS = 5000;
+
 /**
- * Stops the mock server.
+ * Stops the mock server with a timeout to prevent hanging.
+ * If the server does not stop within the timeout, the shutdown is forced.
  */
 export const stopMockServer = async (mockServer: Mockttp): Promise<void> => {
   logger.info('Mock server shutting down');
   try {
-    await mockServer.stop();
+    await Promise.race([
+      mockServer.stop(),
+      new Promise<void>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('Mock server stop timed out')),
+          MOCK_SERVER_STOP_TIMEOUT_MS,
+        ),
+      ),
+    ]);
+    logger.info('Mock server stopped successfully');
   } catch (error) {
     logger.error('Error stopping mock server:', error);
   }

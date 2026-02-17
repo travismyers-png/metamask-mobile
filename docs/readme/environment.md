@@ -95,7 +95,7 @@ Ensure you are using the correct yarn version (yarn v1) as noted in the `package
 
 Install [Android Studio](https://developer.android.com/studio)
 
-- Set environment variable `JAVA_HOME=/Applications/Android Studio.app/Contents/jbr/Contents/Home` to use the Java version shipped with Android Studio
+- Java 21 (LTS) is required for Android development in this project. Set environment variable `JAVA_HOME=/Applications/Android Studio.app/Contents/jbr/Contents/Home` to use the Java version shipped with Android Studio. Verify your Java version by running `java -version` and ensure it reports Java 21.
 - Go to Settings > Languages & Frameworks > Android SDK
 - Shortcut: Selecting `More Actions` > `SDK Manager` from the "Welcome to Android Studio" page will also bring you here.
   - Select `SDK Tools` tab
